@@ -1,0 +1,5 @@
+scan-tests
+*.ipa
+__pycache__/
+xcuserdata/
+build/
