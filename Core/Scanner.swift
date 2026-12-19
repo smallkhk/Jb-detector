@@ -11,31 +11,63 @@ enum Finding: String {
     case skipped = "Skipped"
 }
 
+struct Check {
+    let title: String
+    let detail: String
+    let finding: Finding
+}
+
 struct Report {
-    let path: Finding
-    let library: Finding
+    let checks: [Check]
 
     var summary: String {
-        if path == .seen || library == .seen { return "Signs detected" }
-        if path == .absent && library == .absent { return "No signs found" }
+        if checks.contains(where: { $0.finding == .seen }) { return "Signs detected" }
+        if !checks.isEmpty && checks.allSatisfy({ $0.finding == .absent }) { return "No signs found" }
         return "Inconclusive"
     }
 }
 
 enum Scanner {
+    static let groups = [
+        ("Rootless paths", ["/var/jb", "/private/var/jb"]),
+        ("Tweak folders", ["/Library/MobileSubstrate/DynamicLibraries", "/usr/lib/TweakInject",
+                           "/var/jb/Library/MobileSubstrate/DynamicLibraries", "/var/jb/usr/lib/TweakInject"]),
+        ("Hook libraries", ["/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
+                            "/usr/lib/libhooker.dylib", "/usr/lib/libsubstitute.dylib",
+                            "/var/jb/usr/lib/libellekit.dylib", "/var/jb/usr/lib/libhooker.dylib"]),
+        ("Package databases", ["/var/lib/dpkg/status", "/var/jb/var/lib/dpkg/status",
+                               "/var/lib/apt/lists", "/var/jb/var/lib/apt/lists"])
+    ]
     static let names: Set<String> = [
-        "ellekit.dylib", "libellekit.dylib", "mobilesubstrate.dylib",
-        "substitute-inserter.dylib", "libhooker.dylib"
+        "ellekit.dylib", "libellekit.dylib", "mobilesubstrate.dylib", "cydiasubstrate",
+        "substitute-inserter.dylib", "libhooker.dylib", "libsubstitute.dylib",
+        "substituteloader.dylib", "tweakinject.dylib", "libsubstrate.dylib"
     ]
 
-    static func scan(device: Bool, path: () -> Finding, images: () -> [String?]) -> Report {
-        guard device else { return Report(path: .skipped, library: .skipped) }
-        let list = images()
-        let matched = list.compactMap { $0 }.contains {
-            names.contains(($0 as NSString).lastPathComponent.lowercased())
+    static func scan(device: Bool, path: (String) -> Finding, images: () -> [String?]) -> Report {
+        var checks = groups.map { title, paths -> Check in
+            let results = device ? paths.map(path) : []
+            if let i = results.firstIndex(of: .seen) {
+                return Check(title: title, detail: paths[i], finding: .seen)
+            }
+            let status: Finding = !device ? .skipped : (results.contains(.unknown) ? .unknown : .absent)
+            return Check(title: title, detail: "\(paths.count) locations", finding: status)
         }
-        let incomplete = list.isEmpty || list.contains(nil)
-        return Report(path: path(), library: matched ? .seen : (incomplete ? .unknown : .absent))
+        let list = device ? images() : []
+        let loaded = list.compactMap { $0 }
+        let incomplete = list.isEmpty || list.contains(nil) || loaded.contains("")
+        let fallback: Finding = !device ? .skipped : (incomplete ? .unknown : .absent)
+        let match = loaded.map { ($0 as NSString).lastPathComponent }.first {
+            names.contains($0.lowercased())
+        }
+        checks.append(Check(title: "Loaded libraries", detail: match ?? "Known hook names",
+                            finding: match == nil ? fallback : .seen))
+        let folders = ["/var/jb/", "/private/var/jb/", "/Library/MobileSubstrate/DynamicLibraries/",
+                       "/usr/lib/TweakInject/"]
+        let folder = folders.first { prefix in loaded.contains { $0.hasPrefix(prefix) } }
+        checks.append(Check(title: "Library origins", detail: folder ?? "This process only",
+                            finding: folder == nil ? fallback : .seen))
+        return Report(checks: checks)
     }
 
     #if os(iOS)
@@ -46,9 +78,9 @@ enum Scanner {
     #endif
 
     static func run() -> Report {
-        scan(device: device, path: {
+        scan(device: device, path: { location in
             var metadata = stat()
-            if lstat("/var/jb", &metadata) == 0 { return .seen }
+            if lstat(location, &metadata) == 0 { return .seen }
             return errno == ENOENT ? .absent : .unknown
         }, images: {
             (0..<_dyld_image_count()).map { index -> String? in
